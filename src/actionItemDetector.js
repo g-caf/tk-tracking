@@ -6,7 +6,7 @@ let model = null;
 
 const ACTION_ITEMS_CHANNEL_ID = process.env.ACTION_ITEMS_CHANNEL_ID;
 
-const SYSTEM_PROMPT = `You analyze Slack messages to detect action items for Tarun or Kaela.
+const DETECTION_PROMPT = `You analyze Slack messages to detect action items for Tarun or Kaela.
 
 Be LIBERAL in what you consider an action item. Include:
 - Direct requests or asks ("can you...", "please...", "would you mind...")
@@ -18,10 +18,15 @@ Be LIBERAL in what you consider an action item. Include:
 - Deadlines or time-sensitive items
 - Anything that requires future action or response
 
+Respond with ONLY "yes" or "no".`;
+
+const SUMMARY_PROMPT = `You summarize action items from Slack conversations for Tarun or Kaela.
+
+Given a thread of messages, write a brief, contextually helpful recap of the action item. Be concise but include enough context that someone can understand what's needed without reading the original thread.
+
 Respond in JSON format:
 {
-  "isActionItem": true/false,
-  "summary": "Brief 1-line summary of the action item (or null if not an action item)",
+  "summary": "A helpful 1-2 sentence recap with context",
   "assignedTo": "Tarun" or "Kaela" or "Both" or null,
   "urgency": "high" or "medium" or "low"
 }
@@ -37,36 +42,45 @@ function init(client) {
   }
 }
 
+async function getThreadContext(channel, ts) {
+  try {
+    const result = await slackClient.conversations.replies({
+      channel,
+      ts,
+      limit: 10,
+    });
+    
+    if (!result.messages || result.messages.length === 0) {
+      return null;
+    }
+    
+    return result.messages.map((msg, i) => `[${i + 1}] ${msg.text}`).join('\n\n');
+  } catch (error) {
+    return null;
+  }
+}
+
 async function analyzeAndLog({ text, user, channel, ts, context }) {
   if (!slackClient || !model || !text || !ACTION_ITEMS_CHANNEL_ID) return;
   
   try {
-    const prompt = `${SYSTEM_PROMPT}
-
-Context: ${context}
-
-Message: "${text}"`;
-
-    const result = await model.generateContent(prompt);
-    const response = result.response.text().trim();
+    const detectionPrompt = `${DETECTION_PROMPT}\n\nContext: ${context}\n\nMessage: "${text}"`;
+    const detectionResult = await model.generateContent(detectionPrompt);
+    const isActionItem = detectionResult.response.text().trim().toLowerCase() === 'yes';
     
-    // Parse JSON from response
+    if (!isActionItem) return;
+    
+    const threadContext = await getThreadContext(channel, ts);
+    const messagesForSummary = threadContext || `[1] ${text}`;
+    
+    const summaryPrompt = `${SUMMARY_PROMPT}\n\nContext: ${context}\n\nThread messages:\n${messagesForSummary}`;
+    const summaryResult = await model.generateContent(summaryPrompt);
+    const response = summaryResult.response.text().trim();
+    
     const jsonMatch = response.match(/\{[\s\S]*\}/);
     if (!jsonMatch) return;
     
     const analysis = JSON.parse(jsonMatch[0]);
-    
-    if (!analysis.isActionItem) return;
-    
-    const timestamp = new Date(parseFloat(ts) * 1000);
-    const formattedTime = timestamp.toLocaleString('en-US', {
-      weekday: 'short',
-      month: 'short',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true,
-    });
     
     const messageLink = `https://slack.com/archives/${channel}/p${ts.replace('.', '')}`;
     
@@ -76,28 +90,14 @@ Message: "${text}"`;
       low: '🟢',
     }[analysis.urgency] || '⚪';
     
-    const truncatedText = text.length > 300 ? text.slice(0, 300) + '...' : text;
-    
     const blocks = [
       {
         type: 'section',
         text: {
           type: 'mrkdwn',
           text: `${urgencyEmoji} *${analysis.summary}*\n\n` +
-            `*For:* ${analysis.assignedTo || 'Unknown'}\n` +
-            `*From:* <@${user}> in <#${channel}>\n` +
-            `*Message:* ${truncatedText}\n\n` +
-            `<${messageLink}|View Original>`,
+            `*For:* ${analysis.assignedTo || 'Unknown'} · <@${user}> in <#${channel}> · <${messageLink}|View>`,
         },
-      },
-      {
-        type: 'context',
-        elements: [
-          {
-            type: 'mrkdwn',
-            text: `🕐 ${formattedTime}`,
-          },
-        ],
       },
     ];
     
